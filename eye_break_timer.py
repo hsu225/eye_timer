@@ -6,13 +6,20 @@ Default schedule:
  - Micro break every 20 minutes for 20 seconds (look far, blink, relax focus).
  - Long break after 50 minutes for 10 minutes (stand, walk, stretch).
 
-Adjust timings with CLI flags. Example for a 60/10 cycle:
-    python eye_break_timer.py --focus 60 --long-break 10
+Reminder channels can be combined:
+ - console: print reminders and countdowns in the terminal
+ - sound: play short beeps
+ - toast: show a non-blocking Windows toast notification
+ - popup: show a blocking Windows message box
 """
 
 import argparse
+import os
+import subprocess
+import sys
 import time
-from typing import Optional
+from dataclasses import dataclass
+from pathlib import Path
 
 try:
     import winsound  # Windows beep
@@ -20,40 +27,158 @@ except ImportError:  # pragma: no cover - unlikely off Windows
     winsound = None
 
 
-def beep(sound_on: bool) -> None:
+@dataclass(frozen=True)
+class ReminderConfig:
+    sound: bool
+    popup: bool
+    toast: bool
+    console: bool
+
+
+STARTUP_FILE_NAME = "EyeBreakTimer.cmd"
+
+
+def startup_file_path() -> Path:
+    """Return the current user's Windows Startup file path for this timer."""
+    appdata = os.environ.get("APPDATA")
+    if not appdata:
+        raise RuntimeError("Cannot locate %APPDATA% for Startup folder.")
+
+    startup_dir = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+    return startup_dir / STARTUP_FILE_NAME
+
+
+def resolve_pythonw() -> str:
+    """Prefer pythonw.exe so the timer can run without a visible terminal."""
+    exe_path = Path(sys.executable)
+    if exe_path.name.lower() == "python.exe":
+        candidate = exe_path.with_name("pythonw.exe")
+        if candidate.exists():
+            return str(candidate)
+    return str(exe_path)
+
+
+def install_startup_task() -> Path:
+    """Create a Startup .cmd file so the timer starts automatically after login."""
+    startup_path = startup_file_path()
+    startup_path.parent.mkdir(parents=True, exist_ok=True)
+
+    script_path = Path(__file__).resolve()
+    python_exe = resolve_pythonw()
+    command = (
+        f'"{python_exe}" "{script_path}" '
+        "--focus 50 --long-break 10 --micro-every 20 --micro-len 20 "
+        "--sound --toast --no-console --no-popup"
+    )
+
+    content = "\n".join(
+        [
+            "@echo off",
+            "REM Auto-started by EyeBreakTimer.",
+            command,
+            "",
+        ]
+    )
+    startup_path.write_text(content, encoding="utf-8")
+    return startup_path
+
+
+def remove_startup_task() -> Path:
+    """Remove the Startup .cmd file if it exists."""
+    startup_path = startup_file_path()
+    if startup_path.exists():
+        startup_path.unlink()
+    return startup_path
+
+
+def beep(sound_on: bool, urgent: bool = False) -> None:
     """Play a short notification sound if enabled."""
     if not sound_on:
         return
+
     if winsound:
-        winsound.Beep(880, 180)
-        winsound.Beep(660, 180)
-    else:
-        print("(ding!)")
+        pattern = [(880, 180), (660, 180)]
+        if urgent:
+            pattern = [(1046, 220), (880, 220), (1046, 220)]
+        for frequency, duration in pattern:
+            winsound.Beep(frequency, duration)
+        return
+
+    marker = "(ding! ding! ding!)" if urgent else "(ding!)"
+    print(marker)
+
+
+def console_notice(title: str, message: str, enabled: bool) -> None:
+    """Print reminder text in the terminal when enabled."""
+    if not enabled:
+        return
+    print(f"\n[{title}] {message}")
 
 
 def popup(title: str, message: str, enabled: bool) -> None:
-    """Show a Windows message box when enabled."""
+    """Show a blocking Windows message box when enabled."""
     if not enabled:
         return
+
     try:
         import ctypes
 
-        ctypes.windll.user32.MessageBoxW(0, message, title, 0x00000040)
+        info_icon = 0x00000040
+        set_foreground = 0x00010000
+        topmost = 0x00040000
+        flags = info_icon | set_foreground | topmost
+        ctypes.windll.user32.MessageBoxW(0, message, title, flags)
     except Exception:
-        # Fallback: at least print to console.
         print(f"[Popup wanted but failed] {title}: {message}")
 
 
-def countdown(label: str, seconds: int, sound_on: bool) -> None:
+def toast(title: str, message: str, enabled: bool) -> None:
+    """Show a non-blocking Windows toast notification when enabled."""
+    if not enabled:
+        return
+
+    escaped_title = title.replace("'", "''")
+    escaped_message = message.replace("'", "''")
+    script = f"""
+    [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
+    [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null
+    $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+    $xml.LoadXml("<toast><visual><binding template='ToastGeneric'><text>{escaped_title}</text><text>{escaped_message}</text></binding></visual></toast>")
+    $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+    $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('EyeBreakTimer')
+    $notifier.Show($toast)
+    """
+
+    try:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command", script],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        print(f"[Toast wanted but failed] {title}: {message}")
+
+
+def notify(title: str, message: str, reminder: ReminderConfig, urgent: bool = False) -> None:
+    """Send a reminder through the configured channels."""
+    console_notice(title, message, reminder.console)
+    beep(reminder.sound, urgent=urgent)
+    toast(title, message, reminder.toast)
+    popup(title, message, reminder.popup)
+
+
+def countdown(label: str, seconds: int, reminder: ReminderConfig) -> None:
     """Display a countdown for the break and signal start/end."""
-    beep(sound_on)
-    print(f"\n{label} — {seconds}s")
+    print(f"\n{label} - {seconds}s")
     for remaining in range(seconds, 0, -1):
-        print(f"  Remaining: {remaining:>3}s", end="\r", flush=True)
+        if reminder.console:
+            print(f"  Remaining: {remaining:>3}s", end="\r", flush=True)
         time.sleep(1)
-    print(" " * 24, end="\r", flush=True)
-    print(f"{label} done.\n")
-    beep(sound_on)
+    if reminder.console:
+        print(" " * 24, end="\r", flush=True)
+        print(f"{label} done.\n")
+    beep(reminder.sound)
 
 
 def run_timer(
@@ -61,8 +186,7 @@ def run_timer(
     long_break_minutes: int,
     micro_every_minutes: int,
     micro_seconds: int,
-    sound_on: bool,
-    popup_on: bool,
+    reminder: ReminderConfig,
 ) -> None:
     cycle = 1
     focus_seconds = focus_minutes * 60
@@ -73,6 +197,8 @@ def run_timer(
         f"Starting eye & posture timer: focus {focus_minutes}m, "
         f"micro break every {micro_every_minutes}m for {micro_seconds}s, "
         f"long break {long_break_minutes}m.\n"
+        f"Channels: console={reminder.console}, sound={reminder.sound}, "
+        f"toast={reminder.toast}, popup={reminder.popup}\n"
         "Press Ctrl+C to stop.\n"
     )
 
@@ -87,51 +213,56 @@ def run_timer(
             remaining_focus = int(max(0, focus_seconds - elapsed))
             remaining_micro = int(max(0, next_micro - now))
 
-            # Live status line for the current cycle.
-            print(
-                f"Focus remaining: {remaining_focus:>4}s | "
-                f"Next micro in: {remaining_micro:>4}s",
-                end="\r",
-                flush=True,
-            )
+            if reminder.console:
+                print(
+                    f"Focus remaining: {remaining_focus:>4}s | "
+                    f"Next micro in: {remaining_micro:>4}s",
+                    end="\r",
+                    flush=True,
+                )
 
             if now >= next_micro:
-                # Clear status line before popup/countdown output.
-                print(" " * 60, end="\r", flush=True)
-                popup(
+                if reminder.console:
+                    print(" " * 60, end="\r", flush=True)
+                notify(
                     "Micro break",
-                    "抬頭遠望 20 秒，放鬆眼睛並眨眼補水。",
-                    popup_on,
+                    "Look far away, blink, and relax your focus for 20 seconds.",
+                    reminder,
                 )
                 countdown(
-                    "Micro break — look far away / blink",
+                    "Micro break - look far away / blink",
                     micro_seconds,
-                    sound_on,
+                    reminder,
                 )
                 next_micro += micro_every_seconds
 
             if elapsed >= focus_seconds:
-                print(" " * 60, end="\r", flush=True)
+                if reminder.console:
+                    print(" " * 60, end="\r", flush=True)
                 break
 
             time.sleep(1)
 
-        popup(
+        notify(
             "Long break",
-            "起身走動、伸展 5–10 分鐘，放鬆肩頸與眼睛。",
-            popup_on,
+            "Stand up, walk around, and stretch for your long break.",
+            reminder,
+            urgent=True,
         )
         countdown(
-            "Long break — stand, walk, stretch",
+            "Long break - stand, walk, stretch",
             long_break_seconds,
-            sound_on,
+            reminder,
         )
         cycle += 1
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Eye and posture break timer (20-20-20 + 50/10 or 60/10)."
+        description=(
+            "Eye and posture break timer. Reminder channels are composable; "
+            "popup is blocking, while toast/sound/console are non-blocking."
+        )
     )
     parser.add_argument(
         "--focus",
@@ -158,27 +289,96 @@ def parse_args() -> argparse.Namespace:
         help="Micro break length in seconds (default: 20).",
     )
     parser.add_argument(
-        "--no-sound",
-        action="store_true",
-        help="Disable beep notifications.",
+        "--sound",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Play reminder beeps. Non-blocking and can be combined with popup, "
+            "toast, or console output. Default: on."
+        ),
     )
     parser.add_argument(
-        "--no-popup",
-        action="store_true",
-        help="不要彈出 Windows 訊息框提醒（預設會顯示）。",
+        "--popup",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Show a Windows message box reminder. Blocking: the timer waits "
+            "until the popup is dismissed. Default: off."
+        ),
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--toast",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Show a Windows toast notification. Non-blocking and can be combined "
+            "with sound or console reminders. Default: on."
+        ),
+    )
+    parser.add_argument(
+        "--console",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Print reminder messages and countdowns in the terminal. "
+            "Non-blocking. Default: on."
+        ),
+    )
+    parser.add_argument(
+        "--install-startup",
+        action="store_true",
+        help=(
+            "Install this timer into Windows Startup for the current user. "
+            "It will auto-run after login without requiring a terminal."
+        ),
+    )
+    parser.add_argument(
+        "--remove-startup",
+        action="store_true",
+        help="Remove the timer's Windows Startup entry for the current user.",
+    )
+    args = parser.parse_args()
+
+    if args.install_startup and args.remove_startup:
+        parser.error("Use only one of --install-startup or --remove-startup.")
+
+    if args.install_startup or args.remove_startup:
+        return args
+
+    if not any((args.sound, args.popup, args.toast, args.console)):
+        parser.error(
+            "At least one reminder channel must be enabled. "
+            "Use one of --sound, --popup, --toast, or --console."
+        )
+
+    return args
 
 
 def main() -> None:
     args = parse_args()
+
+    if args.install_startup:
+        path = install_startup_task()
+        print(f"Startup entry installed: {path}")
+        return
+
+    if args.remove_startup:
+        path = remove_startup_task()
+        print(f"Startup entry removed (if present): {path}")
+        return
+
+    reminder = ReminderConfig(
+        sound=args.sound,
+        popup=args.popup,
+        toast=args.toast,
+        console=args.console,
+    )
     run_timer(
         focus_minutes=args.focus,
         long_break_minutes=args.long_break,
         micro_every_minutes=args.micro_every,
         micro_seconds=args.micro_len,
-        sound_on=not args.no_sound,
-        popup_on=not args.no_popup,
+        reminder=reminder,
     )
 
 
