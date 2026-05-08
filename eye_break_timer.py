@@ -15,10 +15,11 @@ Reminder channels can be combined:
 
 import argparse
 import os
+import shlex
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 try:
@@ -36,9 +37,18 @@ class ReminderConfig:
 
 
 STARTUP_FILE_NAME = "EyeBreakTimer.cmd"
+LINUX_SERVICE_NAME = "eye-break-timer.service"
 
 
-def startup_file_path() -> Path:
+def is_windows() -> bool:
+    return sys.platform.startswith("win")
+
+
+def is_linux() -> bool:
+    return sys.platform.startswith("linux")
+
+
+def windows_startup_file_path() -> Path:
     """Return the current user's Windows Startup file path for this timer."""
     appdata = os.environ.get("APPDATA")
     if not appdata:
@@ -46,6 +56,11 @@ def startup_file_path() -> Path:
 
     startup_dir = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
     return startup_dir / STARTUP_FILE_NAME
+
+
+def linux_service_file_path() -> Path:
+    """Return the Linux user-level systemd service file path."""
+    return Path.home() / ".config" / "systemd" / "user" / LINUX_SERVICE_NAME
 
 
 def resolve_pythonw() -> str:
@@ -58,9 +73,33 @@ def resolve_pythonw() -> str:
     return str(exe_path)
 
 
-def install_startup_task() -> Path:
+def resolve_python() -> str:
+    """Return the active Python executable path."""
+    return str(Path(sys.executable).resolve())
+
+
+def run_systemctl_user(*args: str) -> None:
+    """Run systemctl --user with consistent error handling."""
+    try:
+        subprocess.run(
+            ["systemctl", "--user", *args],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("systemctl is not available on this Linux system.") from exc
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or "").strip()
+        if not detail:
+            detail = f"exit code {exc.returncode}"
+        raise RuntimeError(f"systemctl --user {' '.join(args)} failed: {detail}") from exc
+
+
+def install_windows_startup_task() -> Path:
     """Create a Startup .cmd file so the timer starts automatically after login."""
-    startup_path = startup_file_path()
+    startup_path = windows_startup_file_path()
     startup_path.parent.mkdir(parents=True, exist_ok=True)
 
     script_path = Path(__file__).resolve()
@@ -83,12 +122,92 @@ def install_startup_task() -> Path:
     return startup_path
 
 
-def remove_startup_task() -> Path:
+def remove_windows_startup_task() -> Path:
     """Remove the Startup .cmd file if it exists."""
-    startup_path = startup_file_path()
+    startup_path = windows_startup_file_path()
     if startup_path.exists():
         startup_path.unlink()
     return startup_path
+
+
+def install_linux_startup_task() -> Path:
+    """Install and enable a user-level systemd service on Linux."""
+    service_path = linux_service_file_path()
+    service_path.parent.mkdir(parents=True, exist_ok=True)
+
+    script_path = Path(__file__).resolve()
+    python_exe = resolve_python()
+    args = [
+        python_exe,
+        str(script_path),
+        "--focus",
+        "50",
+        "--long-break",
+        "10",
+        "--micro-every",
+        "20",
+        "--micro-len",
+        "20",
+        "--sound",
+        "--console",
+        "--no-toast",
+        "--no-popup",
+    ]
+    exec_start = " ".join(shlex.quote(part) for part in args)
+
+    content = "\n".join(
+        [
+            "[Unit]",
+            "Description=Eye break timer (CLI)",
+            "After=default.target",
+            "",
+            "[Service]",
+            "Type=simple",
+            f"ExecStart={exec_start}",
+            "Restart=always",
+            "RestartSec=5",
+            "",
+            "[Install]",
+            "WantedBy=default.target",
+            "",
+        ]
+    )
+    service_path.write_text(content, encoding="utf-8")
+    run_systemctl_user("daemon-reload")
+    run_systemctl_user("enable", "--now", LINUX_SERVICE_NAME)
+    return service_path
+
+
+def remove_linux_startup_task() -> Path:
+    """Disable and remove the Linux user-level systemd service."""
+    service_path = linux_service_file_path()
+    try:
+        run_systemctl_user("disable", "--now", LINUX_SERVICE_NAME)
+    except RuntimeError:
+        pass
+    if service_path.exists():
+        service_path.unlink()
+    try:
+        run_systemctl_user("daemon-reload")
+    except RuntimeError:
+        pass
+    return service_path
+
+
+def install_startup_task() -> Path:
+    if is_windows():
+        return install_windows_startup_task()
+    if is_linux():
+        return install_linux_startup_task()
+    raise RuntimeError("Startup installation is supported only on Windows and Linux.")
+
+
+def remove_startup_task() -> Path:
+    if is_windows():
+        return remove_windows_startup_task()
+    if is_linux():
+        return remove_linux_startup_task()
+    raise RuntimeError("Startup removal is supported only on Windows and Linux.")
 
 
 def beep(sound_on: bool, urgent: bool = False) -> None:
@@ -117,7 +236,7 @@ def console_notice(title: str, message: str, enabled: bool) -> None:
 
 def popup(title: str, message: str, enabled: bool) -> None:
     """Show a blocking Windows message box when enabled."""
-    if not enabled:
+    if not enabled or not is_windows():
         return
 
     try:
@@ -134,7 +253,7 @@ def popup(title: str, message: str, enabled: bool) -> None:
 
 def toast(title: str, message: str, enabled: bool) -> None:
     """Show a non-blocking Windows toast notification when enabled."""
-    if not enabled:
+    if not enabled or not is_windows():
         return
 
     escaped_title = title.replace("'", "''")
@@ -166,6 +285,18 @@ def notify(title: str, message: str, reminder: ReminderConfig, urgent: bool = Fa
     beep(reminder.sound, urgent=urgent)
     toast(title, message, reminder.toast)
     popup(title, message, reminder.popup)
+
+
+def normalize_reminder_for_platform(reminder: ReminderConfig) -> ReminderConfig:
+    """Disable unsupported channels on non-Windows platforms."""
+    if is_windows():
+        return reminder
+
+    if reminder.toast:
+        print("Toast notifications are Windows-only; disabling toast on this platform.")
+    if reminder.popup:
+        print("Popup notifications are Windows-only; disabling popup on this platform.")
+    return replace(reminder, toast=False, popup=False)
 
 
 def countdown(label: str, seconds: int, reminder: ReminderConfig) -> None:
@@ -258,6 +389,17 @@ def run_timer(
 
 
 def parse_args() -> argparse.Namespace:
+    default_toast = is_windows()
+    startup_help = (
+        "Install this timer into Windows Startup for the current user. "
+        "It will auto-run after login without requiring a terminal."
+    )
+    if is_linux():
+        startup_help = (
+            "Install this timer as a Linux user-level systemd service and "
+            "enable auto-start for your user session."
+        )
+
     parser = argparse.ArgumentParser(
         description=(
             "Eye and posture break timer. Reminder channels are composable; "
@@ -309,10 +451,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--toast",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=default_toast,
         help=(
             "Show a Windows toast notification. Non-blocking and can be combined "
-            "with sound or console reminders. Default: on."
+            f"with sound or console reminders. Default: {'on' if default_toast else 'off'}."
         ),
     )
     parser.add_argument(
@@ -327,15 +469,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--install-startup",
         action="store_true",
-        help=(
-            "Install this timer into Windows Startup for the current user. "
-            "It will auto-run after login without requiring a terminal."
-        ),
+        help=startup_help,
     )
     parser.add_argument(
         "--remove-startup",
         action="store_true",
-        help="Remove the timer's Windows Startup entry for the current user.",
+        help="Remove the timer's startup entry (Windows Startup or Linux user service).",
     )
     args = parser.parse_args()
 
@@ -373,6 +512,7 @@ def main() -> None:
         toast=args.toast,
         console=args.console,
     )
+    reminder = normalize_reminder_for_platform(reminder)
     run_timer(
         focus_minutes=args.focus,
         long_break_minutes=args.long_break,
