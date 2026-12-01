@@ -11,9 +11,15 @@ Reminder channels can be combined:
  - sound: play short beeps
  - toast: show a non-blocking Windows toast notification
  - popup: show a blocking Windows message box
+
+Settings can live in a JSON file (default: eye_break_timer.json next to this
+script, or --config PATH). Command-line flags override the file, e.g.:
+  {"focus": 45, "long_break": 5, "micro_every": 20, "micro_len": 20,
+   "sound": true, "toast": true, "popup": false, "console": true}
 """
 
 import argparse
+import json
 import os
 import shlex
 import subprocess
@@ -38,6 +44,10 @@ class ReminderConfig:
 
 STARTUP_FILE_NAME = "EyeBreakTimer.cmd"
 LINUX_SERVICE_NAME = "eye-break-timer.service"
+# Toasts from an unregistered app ID are silently dropped; borrow PowerShell's registered one.
+TOAST_APP_ID = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
+DEFAULT_CONFIG_PATH = Path(__file__).resolve().with_name("eye_break_timer.json")
+CONFIG_KEYS = ("focus", "long_break", "micro_every", "micro_len", "sound", "popup", "toast", "console")
 
 
 def is_windows() -> bool:
@@ -97,18 +107,14 @@ def run_systemctl_user(*args: str) -> None:
         raise RuntimeError(f"systemctl --user {' '.join(args)} failed: {detail}") from exc
 
 
-def install_windows_startup_task() -> Path:
+def install_windows_startup_task(config_path: Path) -> Path:
     """Create a Startup .cmd file so the timer starts automatically after login."""
     startup_path = windows_startup_file_path()
     startup_path.parent.mkdir(parents=True, exist_ok=True)
 
     script_path = Path(__file__).resolve()
     python_exe = resolve_pythonw()
-    command = (
-        f'"{python_exe}" "{script_path}" '
-        "--focus 50 --long-break 10 --micro-every 20 --micro-len 20 "
-        "--sound --toast --no-console --no-popup"
-    )
+    command = f'"{python_exe}" "{script_path}" --config "{config_path}"'
 
     content = "\n".join(
         [
@@ -130,29 +136,14 @@ def remove_windows_startup_task() -> Path:
     return startup_path
 
 
-def install_linux_startup_task() -> Path:
+def install_linux_startup_task(config_path: Path) -> Path:
     """Install and enable a user-level systemd service on Linux."""
     service_path = linux_service_file_path()
     service_path.parent.mkdir(parents=True, exist_ok=True)
 
     script_path = Path(__file__).resolve()
     python_exe = resolve_python()
-    args = [
-        python_exe,
-        str(script_path),
-        "--focus",
-        "50",
-        "--long-break",
-        "10",
-        "--micro-every",
-        "20",
-        "--micro-len",
-        "20",
-        "--sound",
-        "--console",
-        "--no-toast",
-        "--no-popup",
-    ]
+    args = [python_exe, str(script_path), "--config", str(config_path)]
     exec_start = " ".join(shlex.quote(part) for part in args)
 
     content = "\n".join(
@@ -194,11 +185,11 @@ def remove_linux_startup_task() -> Path:
     return service_path
 
 
-def install_startup_task() -> Path:
+def install_startup_task(config_path: Path) -> Path:
     if is_windows():
-        return install_windows_startup_task()
+        return install_windows_startup_task(config_path)
     if is_linux():
-        return install_linux_startup_task()
+        return install_linux_startup_task(config_path)
     raise RuntimeError("Startup installation is supported only on Windows and Linux.")
 
 
@@ -264,7 +255,7 @@ def toast(title: str, message: str, enabled: bool) -> None:
     $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
     $xml.LoadXml("<toast><visual><binding template='ToastGeneric'><text>{escaped_title}</text><text>{escaped_message}</text></binding></visual></toast>")
     $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
-    $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('EyeBreakTimer')
+    $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{TOAST_APP_ID}')
     $notifier.Show($toast)
     """
 
@@ -274,6 +265,7 @@ def toast(title: str, message: str, enabled: bool) -> None:
             check=False,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
         )
     except Exception:
         print(f"[Toast wanted but failed] {title}: {message}")
@@ -388,6 +380,23 @@ def run_timer(
         cycle += 1
 
 
+def apply_config(parser: argparse.ArgumentParser, path: Path) -> None:
+    """Use values from a JSON config file as argparse defaults."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        parser.error(f"Cannot read config {path}: {exc}")
+    if not isinstance(data, dict):
+        parser.error(f"Config {path} must be a JSON object.")
+    for key, value in data.items():
+        if key not in CONFIG_KEYS or type(value) is not type(parser.get_default(key)):
+            parser.error(
+                f"Invalid config entry {key!r}: {value!r} in {path}. "
+                f"Allowed keys: {', '.join(CONFIG_KEYS)}."
+            )
+    parser.set_defaults(**data)
+
+
 def parse_args() -> argparse.Namespace:
     default_toast = is_windows()
     startup_help = (
@@ -467,6 +476,11 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--config",
+        type=Path,
+        help=f"JSON settings file; command-line flags override it (default: {DEFAULT_CONFIG_PATH}).",
+    )
+    parser.add_argument(
         "--install-startup",
         action="store_true",
         help=startup_help,
@@ -477,6 +491,9 @@ def parse_args() -> argparse.Namespace:
         help="Remove the timer's startup entry (Windows Startup or Linux user service).",
     )
     args = parser.parse_args()
+    if args.config or DEFAULT_CONFIG_PATH.exists():
+        apply_config(parser, args.config or DEFAULT_CONFIG_PATH)
+        args = parser.parse_args()
 
     if args.install_startup and args.remove_startup:
         parser.error("Use only one of --install-startup or --remove-startup.")
@@ -497,7 +514,7 @@ def main() -> None:
     args = parse_args()
 
     if args.install_startup:
-        path = install_startup_task()
+        path = install_startup_task((args.config or DEFAULT_CONFIG_PATH).resolve())
         print(f"Startup entry installed: {path}")
         return
 
