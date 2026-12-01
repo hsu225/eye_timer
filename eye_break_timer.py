@@ -344,12 +344,13 @@ def run_timer(
                     flush=True,
                 )
 
-            if now >= next_micro:
+            # A micro break due at/after the end of focus is covered by the long break.
+            if now >= next_micro and next_micro < focus_start + focus_seconds:
                 if reminder.console:
                     print(" " * 60, end="\r", flush=True)
                 notify(
                     "Micro break",
-                    "Look far away, blink, and relax your focus for 20 seconds.",
+                    f"Look far away, blink, and relax your focus for {micro_seconds} seconds.",
                     reminder,
                 )
                 countdown(
@@ -494,6 +495,10 @@ def parse_args() -> argparse.Namespace:
     if args.config or DEFAULT_CONFIG_PATH.exists():
         apply_config(parser, args.config or DEFAULT_CONFIG_PATH)
         args = parser.parse_args()
+
+    for name in ("focus", "long_break", "micro_every", "micro_len"):
+        if getattr(args, name) < 1:
+            parser.error(f"--{name.replace('_', '-')} must be at least 1 (got {getattr(args, name)}).")
 
     if args.install_startup and args.remove_startup:
         parser.error("Use only one of --install-startup or --remove-startup.")
