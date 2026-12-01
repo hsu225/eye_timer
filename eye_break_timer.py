@@ -107,14 +107,14 @@ def run_systemctl_user(*args: str) -> None:
         raise RuntimeError(f"systemctl --user {' '.join(args)} failed: {detail}") from exc
 
 
-def install_windows_startup_task(config_path: Path) -> Path:
+def install_windows_startup_task(config_args: list[str]) -> Path:
     """Create a Startup .cmd file so the timer starts automatically after login."""
     startup_path = windows_startup_file_path()
     startup_path.parent.mkdir(parents=True, exist_ok=True)
 
     script_path = Path(__file__).resolve()
     python_exe = resolve_pythonw()
-    command = f'"{python_exe}" "{script_path}" --config "{config_path}"'
+    command = f'"{python_exe}" "{script_path}"' + "".join(f' "{arg}"' for arg in config_args)
 
     content = "\n".join(
         [
@@ -136,14 +136,14 @@ def remove_windows_startup_task() -> Path:
     return startup_path
 
 
-def install_linux_startup_task(config_path: Path) -> Path:
+def install_linux_startup_task(config_args: list[str]) -> Path:
     """Install and enable a user-level systemd service on Linux."""
     service_path = linux_service_file_path()
     service_path.parent.mkdir(parents=True, exist_ok=True)
 
     script_path = Path(__file__).resolve()
     python_exe = resolve_python()
-    args = [python_exe, str(script_path), "--config", str(config_path)]
+    args = [python_exe, str(script_path), *config_args]
     exec_start = " ".join(shlex.quote(part) for part in args)
 
     content = "\n".join(
@@ -185,11 +185,11 @@ def remove_linux_startup_task() -> Path:
     return service_path
 
 
-def install_startup_task(config_path: Path) -> Path:
+def install_startup_task(config_args: list[str]) -> Path:
     if is_windows():
-        return install_windows_startup_task(config_path)
+        return install_windows_startup_task(config_args)
     if is_linux():
-        return install_linux_startup_task(config_path)
+        return install_linux_startup_task(config_args)
     raise RuntimeError("Startup installation is supported only on Windows and Linux.")
 
 
@@ -514,7 +514,9 @@ def main() -> None:
     args = parse_args()
 
     if args.install_startup:
-        path = install_startup_task((args.config or DEFAULT_CONFIG_PATH).resolve())
+        # Forward --config only when given; otherwise the default file is optional at login.
+        config_args = ["--config", str(args.config.resolve())] if args.config else []
+        path = install_startup_task(config_args)
         print(f"Startup entry installed: {path}")
         return
 
